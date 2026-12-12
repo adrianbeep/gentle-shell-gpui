@@ -265,14 +265,33 @@ impl MemoryView {
         }
     }
 
-    /// The words a read's errors are made of. The reads run off the UI
-    /// thread, where the interface language can't be read.
-    fn words(cx: &App) -> client::Words {
-        client::Words {
-            not_running: language::text(cx, "memory.error.not_running"),
-            no_answer: language::text(cx, "memory.error.no_answer_prefix"),
-            answered: language::text(cx, "memory.error.answered_prefix"),
-            without_json: language::text(cx, "memory.error.without_json"),
+    /// The text a failed read shows: the client's kind of failure, written
+    /// in the interface language.
+    fn error_text(error: &client::EngramError, cx: &App) -> String {
+        match error {
+            client::EngramError::Stopped => language::text(cx, "memory.error.not_running"),
+            client::EngramError::Unreachable(cause) => {
+                format!(
+                    "{}: {cause}",
+                    language::text(cx, "memory.error.no_answer_prefix")
+                )
+            }
+            client::EngramError::Text(text) => text.clone(),
+            client::EngramError::Answered { status, error } => match error {
+                Some(error) => error.clone(),
+                None => format!(
+                    "{} {status}",
+                    language::text(cx, "memory.error.answered_prefix")
+                ),
+            },
+            client::EngramError::WithoutJson { status } => format!(
+                "{} {status} {}",
+                language::text(cx, "memory.error.answered_prefix"),
+                language::text(cx, "memory.error.without_json")
+            ),
+            client::EngramError::Remote { machine, cause } => {
+                format!("{machine}: {}", Self::error_text(cause, cx))
+            }
         }
     }
 
@@ -286,11 +305,10 @@ impl MemoryView {
     /// (Engram or its server doesn't list them) hides it.
     fn load_projects(&mut self, cx: &mut Context<Self>) {
         let folder = self.folder.clone();
-        let words = Self::words(cx);
         self._projects = cx.spawn(async move |this, cx| {
             let projects = cx
                 .background_executor()
-                .spawn(async move { client::projects(&folder, &words) })
+                .spawn(async move { client::projects(&folder) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.projects = projects.unwrap_or_default();
@@ -336,7 +354,6 @@ impl MemoryView {
         let query = self.listed.clone();
         let shown = self.shown;
         let focus = self.focus.take();
-        let words = Self::words(cx);
         self.loading = true;
         self._load = cx.spawn(async move |this, cx| {
             let result = cx
@@ -346,16 +363,16 @@ impl MemoryView {
                     // only it fails when Engram can't say which it is.
                     let (project, page) = match scope {
                         MemoryScope::AllProjects => {
-                            (known, client::load(&folder, None, &query, shown, &words))
+                            (known, client::load(&folder, None, &query, shown))
                         }
                         MemoryScope::Project(picked) => {
-                            let page = client::load(&folder, Some(&picked), &query, shown, &words);
+                            let page = client::load(&folder, Some(&picked), &query, shown);
                             (known, page)
                         }
                         MemoryScope::ThisProject => {
                             let project = match known {
                                 Some(known) => Ok(Some(known)),
-                                None => client::current_project(&folder, &words),
+                                None => client::current_project(&folder),
                             };
                             // This computer's Engram not answering leaves
                             // "This project" empty, as ever; another
@@ -365,13 +382,9 @@ impl MemoryView {
                                 project => {
                                     let project = project.ok().flatten();
                                     let page = match project.as_deref() {
-                                        Some(project) => client::load(
-                                            &folder,
-                                            Some(project),
-                                            &query,
-                                            shown,
-                                            &words,
-                                        ),
+                                        Some(project) => {
+                                            client::load(&folder, Some(project), &query, shown)
+                                        }
                                         // Engram has no project for this
                                         // folder, so it has no memories of
                                         // its own: "This project" stays
@@ -392,7 +405,7 @@ impl MemoryView {
                             Some(observation) => missing(observation.id).then_some(observation),
                             None => focus
                                 .filter(|id| missing(*id))
-                                .and_then(|id| client::observation(&folder, id, &words)),
+                                .and_then(|id| client::observation(&folder, id)),
                         };
                         let extra_id = extra.as_ref().map(|o| o.id);
                         if let Some(observation) = extra {
@@ -426,7 +439,7 @@ impl MemoryView {
                         }
                     }
                     Err(error) => {
-                        this.error = Some(error);
+                        this.error = Some(Self::error_text(&error, cx));
                         this.more = false;
                         this.extra = None;
                         this.items.clear();
@@ -436,5 +449,82 @@ impl MemoryView {
             });
         });
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+
+    use super::MemoryView;
+    use crate::features::memory::client;
+    use crate::shared::language;
+
+    /// A failure says what it always said: the kind the client reports is
+    /// written in the interface language, with the words the catalog has.
+    #[gpui::test]
+    fn a_failure_says_the_words_the_catalog_has(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            language::use_for_test("es", cx);
+        });
+        cx.update(|cx| {
+            assert_eq!(
+                MemoryView::error_text(&client::EngramError::Stopped, cx),
+                language::text(cx, "memory.error.not_running")
+            );
+            assert_eq!(
+                MemoryView::error_text(
+                    &client::EngramError::Unreachable("connection reset".into()),
+                    cx
+                ),
+                format!(
+                    "{}: connection reset",
+                    language::text(cx, "memory.error.no_answer_prefix")
+                )
+            );
+            assert_eq!(
+                MemoryView::error_text(&client::EngramError::Text("the body ended".into()), cx),
+                "the body ended"
+            );
+            assert_eq!(
+                MemoryView::error_text(
+                    &client::EngramError::Answered {
+                        status: 404,
+                        error: Some("not found".into())
+                    },
+                    cx
+                ),
+                "not found"
+            );
+            assert_eq!(
+                MemoryView::error_text(
+                    &client::EngramError::Answered {
+                        status: 404,
+                        error: None
+                    },
+                    cx
+                ),
+                format!("{} 404", language::text(cx, "memory.error.answered_prefix"))
+            );
+            assert_eq!(
+                MemoryView::error_text(&client::EngramError::WithoutJson { status: 500 }, cx),
+                format!(
+                    "{} 500 {}",
+                    language::text(cx, "memory.error.answered_prefix"),
+                    language::text(cx, "memory.error.without_json")
+                )
+            );
+            assert_eq!(
+                MemoryView::error_text(
+                    &client::EngramError::Remote {
+                        machine: "studio".into(),
+                        cause: Box::new(client::EngramError::Stopped),
+                    },
+                    cx
+                ),
+                format!("studio: {}", language::text(cx, "memory.error.not_running"))
+            );
+        });
     }
 }

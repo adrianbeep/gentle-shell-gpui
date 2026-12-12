@@ -14,14 +14,31 @@ use serde_json::Value;
 
 use crate::features::backend::Folder;
 
-/// The text an error the screen shows is made of. These requests run on the
-/// background executor, where there is no `&App` to read the interface
-/// language from, so the screen builds them before handing the job over.
-pub(super) struct Words {
-    pub(super) not_running: String,
-    pub(super) no_answer: String,
-    pub(super) answered: String,
-    pub(super) without_json: String,
+/// Why a read of Engram failed. The client says what happened; the screen
+/// writes it in the interface language.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum EngramError {
+    /// Nothing is listening: Engram is not running.
+    Stopped,
+    /// Something is there, but the request never got an answer.
+    Unreachable(String),
+    /// The failure's own text, which is the message as it is: another
+    /// machine's Engram said it (the relay names the machine), or the body
+    /// could not be read.
+    Text(String),
+    /// Engram answered with an error.
+    Answered {
+        status: u16,
+        /// What Engram said in its `error` field, when it said anything.
+        error: Option<String>,
+    },
+    /// Engram answered, but not with JSON.
+    WithoutJson { status: u16 },
+    /// Another machine's Engram said this: the machine is named.
+    Remote {
+        machine: String,
+        cause: Box<EngramError>,
+    },
 }
 
 /// `ENGRAM_URL`, else `ENGRAM_PORT` on loopback, else Engram's default port.
@@ -40,14 +57,18 @@ fn base_url() -> String {
 
 /// What `folder`'s Engram answers `read`: its JSON, or why not. Another
 /// machine's says which machine it was.
-fn get(folder: &Folder, read: &EngramRead, words: &Words) -> Result<Value, String> {
+fn get(folder: &Folder, read: &EngramRead) -> Result<Value, EngramError> {
     let Some(machine) = folder.machine() else {
-        let (status, body) = here(read, words)?;
-        return answer(status, body, words);
+        let (status, body) = here(read)?;
+        return answer(status, body);
     };
-    let answered = machine.engram(read)?;
-    answer(answered.status, answered.body, words)
-        .map_err(|error| format!("{}: {error}", machine.name()))
+    let answered = machine
+        .engram(read)
+        .map_err(|error| EngramError::Text(error.to_string()))?;
+    answer(answered.status, answered.body).map_err(|cause| EngramError::Remote {
+        machine: machine.name().to_string(),
+        cause: Box::new(cause),
+    })
 }
 
 /// Whether `error` is nothing listening at all (Engram is stopped), as
@@ -61,7 +82,7 @@ fn stopped(error: &ureq::Error) -> bool {
 /// This computer's Engram's status and JSON body for `read` (`None` when
 /// the body isn't JSON): straight there, never through a proxy the
 /// environment names, which would get the token.
-fn here(read: &EngramRead, words: &Words) -> Result<(u16, Option<Value>), String> {
+fn here(read: &EngramRead) -> Result<(u16, Option<Value>), EngramError> {
     let agent: ureq::Agent = crate::shared::http::config()
         .proxy(None)
         .max_redirects(0)
@@ -79,37 +100,37 @@ fn here(read: &EngramRead, words: &Words) -> Result<(u16, Option<Value>), String
         // A stopped Engram is one thing; a request that never got an answer
         // is another, and says what went wrong instead of blaming the server.
         if stopped(&error) {
-            words.not_running.clone()
+            EngramError::Stopped
         } else {
-            format!("{}: {error}", words.no_answer)
+            EngramError::Unreachable(error.to_string())
         }
     })?;
     let status = response.status().as_u16();
     let body = response
         .body_mut()
         .read_to_string()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| EngramError::Text(e.to_string()))?;
     Ok((status, serde_json::from_str(&body).ok()))
 }
 
 /// Engram's answer as the screen takes it: the JSON of a success, else its
 /// `error`, or why there is none.
-fn answer(status: u16, body: Option<Value>, words: &Words) -> Result<Value, String> {
-    let json = body.ok_or_else(|| format!("{} {status} {}", words.answered, words.without_json))?;
+fn answer(status: u16, body: Option<Value>) -> Result<Value, EngramError> {
+    let json = body.ok_or(EngramError::WithoutJson { status })?;
     if !(200..300).contains(&status) {
-        return Err(json["error"]
-            .as_str()
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("{} {status}", words.answered)));
+        return Err(EngramError::Answered {
+            status,
+            error: json["error"].as_str().map(str::to_string),
+        });
     }
     Ok(json)
 }
 
 /// The project Engram assigns to `folder` (`GET /project/current`); `None`
 /// when it assigns none, and why not when it couldn't be asked.
-pub(super) fn current_project(folder: &Folder, words: &Words) -> Result<Option<String>, String> {
+pub(super) fn current_project(folder: &Folder) -> Result<Option<String>, EngramError> {
     let cwd = folder.to_string_lossy().into_owned();
-    let json = get(folder, &EngramRead::Project { cwd }, words)?;
+    let json = get(folder, &EngramRead::Project { cwd })?;
     Ok(json["project"]
         .as_str()
         .filter(|p| !p.is_empty())
@@ -125,8 +146,7 @@ pub(super) fn load(
     project: Option<&str>,
     query: &str,
     shown: usize,
-    words: &Words,
-) -> Result<(Vec<Observation>, bool), String> {
+) -> Result<(Vec<Observation>, bool), EngramError> {
     let recent = query.trim().is_empty();
     let project_owned = project.map(str::to_string);
     let read = if recent {
@@ -141,15 +161,18 @@ pub(super) fn load(
             limit: 40,
         }
     };
-    match get(folder, &read, words) {
+    match get(folder, &read) {
         Ok(value) if recent => Ok(recent_page(parse_observations(value), shown)),
         Ok(value) => Ok((parse_observations(value), false)),
         // A project Engram has never seen simply has no memories yet; a
-        // request that never got an answer is a failure to show.
-        Err(error)
+        // request that never got an answer is a failure to show. Engram's
+        // own words say which one it is, so the app does not have to read
+        // its own translated text to tell them apart.
+        Err(EngramError::Answered { error, .. })
             if project.is_some()
-                && !error.starts_with(&words.no_answer)
-                && error.contains("not found") =>
+                && error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("not found")) =>
         {
             Ok((Vec::new(), false))
         }
@@ -159,14 +182,14 @@ pub(super) fn load(
 
 /// Every project Engram holds memories of (`GET /projects`), most memories
 /// first, for the project picker.
-pub(super) fn projects(folder: &Folder, words: &Words) -> Result<Vec<ProjectSummary>, String> {
-    get(folder, &EngramRead::Projects, words).map(parse_projects)
+pub(super) fn projects(folder: &Folder) -> Result<Vec<ProjectSummary>, EngramError> {
+    get(folder, &EngramRead::Projects).map(parse_projects)
 }
 
 /// One observation (`GET /observations/{id}`), for a memory the session
 /// status points at that the loaded page doesn't hold.
-pub(super) fn observation(folder: &Folder, id: i64, words: &Words) -> Option<Observation> {
-    serde_json::from_value(get(folder, &EngramRead::Observation { id }, words).ok()?).ok()
+pub(super) fn observation(folder: &Folder, id: i64) -> Option<Observation> {
+    serde_json::from_value(get(folder, &EngramRead::Observation { id }).ok()?).ok()
 }
 
 #[cfg(test)]
@@ -179,15 +202,6 @@ mod tests {
     /// Set in the copy of the test binary a test reads Engram in, with the
     /// environment it gives it.
     const CHILD: &str = "GENTLE_TEST_ENGRAM_CHILD";
-
-    fn words() -> super::Words {
-        super::Words {
-            not_running: "not running".into(),
-            no_answer: "didn't answer".into(),
-            answered: "answered".into(),
-            without_json: "without JSON".into(),
-        }
-    }
 
     /// A loopback listener recording each request's first line and
     /// `Authorization` header, answering `{"project":"shop"}`. Its port, and
@@ -268,6 +282,26 @@ mod tests {
         );
     }
 
+    /// A failure is a kind, not a sentence: the client says what happened
+    /// and the screen writes it in the interface language. Today the client
+    /// hands back the text it was given, and the callers read it to tell
+    /// the failures apart.
+    #[test]
+    fn a_failure_is_a_kind_and_not_a_sentence() {
+        const TEST: &str =
+            "features::memory::client::tests::a_failure_is_a_kind_and_not_a_sentence";
+        if std::env::var_os(CHILD).is_some() {
+            let folder = Folder::here(std::env::temp_dir());
+            let error = super::current_project(&folder).unwrap_err();
+            assert!(
+                matches!(error, super::EngramError::Stopped),
+                "a stopped Engram is its own kind: {error:?}"
+            );
+            return;
+        }
+        run_apart(TEST, &format!("http://127.0.0.1:{}", nothing_listening()));
+    }
+
     /// A server that is there but doesn't answer Engram's request is not a
     /// stopped Engram: the panel says what went wrong, and why.
     #[test]
@@ -275,10 +309,11 @@ mod tests {
         const TEST: &str = "features::memory::client::tests::a_transport_failure_that_is_not_a_stopped_engram_keeps_its_cause";
         if std::env::var_os(CHILD).is_some() {
             let folder = Folder::here(std::env::temp_dir());
-            let error = super::current_project(&folder, &words()).unwrap_err();
-            assert!(!error.contains("not running"), "{error}");
-            assert!(error.starts_with("didn't answer: "), "{error}");
-            assert!(error.len() > "didn't answer: ".len(), "no cause: {error}");
+            let error = super::current_project(&folder).unwrap_err();
+            let super::EngramError::Unreachable(cause) = error else {
+                panic!("a transport failure is not a stopped Engram: {error:?}");
+            };
+            assert!(!cause.is_empty(), "no cause: {cause}");
             return;
         }
         run_apart(TEST, &format!("http://127.0.0.1:{}", not_engram()));
@@ -291,9 +326,10 @@ mod tests {
             "features::memory::client::tests::a_stopped_engram_is_still_reported_as_not_running";
         if std::env::var_os(CHILD).is_some() {
             let folder = Folder::here(std::env::temp_dir());
-            assert_eq!(
-                super::current_project(&folder, &words()),
-                Err("not running".to_string())
+            let error = super::current_project(&folder).unwrap_err();
+            assert!(
+                matches!(error, super::EngramError::Stopped),
+                "nothing is listening: {error:?}"
             );
             return;
         }
@@ -308,7 +344,7 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             let folder = Folder::here(std::env::temp_dir());
             assert_eq!(
-                super::current_project(&folder, &words()),
+                super::current_project(&folder),
                 Ok(Some("shop".to_string()))
             );
             return;
